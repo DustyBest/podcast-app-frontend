@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 
 type AnnouncementResult = 'ended' | 'interrupted';
 
 let cachedVoice: SpeechSynthesisVoice | null = null;
-let isAnnouncing = false;
-let announcementGeneration = 0;
-let currentAudioElement: HTMLAudioElement | null = null;
+let currentAnnouncement: AbortController | null = null;
+
+const TTS_FETCH_TIMEOUT_MS = 6000;
+// Some browsers never report that speech has finished, which would leave the episode waiting forever
+const SPEECH_TIMEOUT_MS = 15000;
 
 function loadVoices() {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -20,9 +22,7 @@ function ensureSpeechSynthesisReady() {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
 
-function buildAnnouncementText(name: string, isContinuing: boolean, pubDate?: string, skipPrefix = false) {
-  if (skipPrefix) return name;
-
+export function buildEpisodeAnnouncement(name: string, isContinuing: boolean, pubDate?: string) {
   if (pubDate) {
     const dateObj = new Date(pubDate);
     const dayOfWeek = dateObj.toLocaleDateString(undefined, { weekday: 'long' });
@@ -41,7 +41,7 @@ function buildAnnouncementText(name: string, isContinuing: boolean, pubDate?: st
 }
 
 // 1. ElevenLabs Audio Fetcher via Backend Proxy
-async function playElevenLabsAnnouncement(text: string): Promise<boolean> {
+async function playElevenLabsAnnouncement(text: string, signal: AbortSignal): Promise<boolean> {
   try {
     const rawBase = import.meta.env.VITE_API_BASE_URL || '';
     
@@ -59,30 +59,31 @@ async function playElevenLabsAnnouncement(text: string): Promise<boolean> {
     // Remove any trailing slash
     apiBase = apiBase.replace(/\/$/, '');
 
-    const res = await fetch(`${apiBase}/api/tts?text=${encodeURIComponent(text)}`);
+    const res = await fetch(`${apiBase}/api/tts?text=${encodeURIComponent(text)}`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(TTS_FETCH_TIMEOUT_MS)]),
+    });
 
     if (!res.ok) return false;
 
     const blob = await res.blob();
+    if (signal.aborted) return false;
+
     const audioUrl = URL.createObjectURL(blob);
+    const audio = new Audio(audioUrl);
 
-    return new Promise((resolve) => {
-      const audio = new Audio(audioUrl);
-      currentAudioElement = audio;
-
-      audio.onended = () => {
+    return await new Promise((resolve) => {
+      const finish = (played: boolean) => {
+        audio.onended = null;
+        audio.onerror = null;
+        audio.pause();
         URL.revokeObjectURL(audioUrl);
-        currentAudioElement = null;
-        resolve(true);
+        resolve(played);
       };
 
-      audio.onerror = () => {
-        URL.revokeObjectURL(audioUrl);
-        currentAudioElement = null;
-        resolve(false);
-      };
-
-      audio.play().catch(() => resolve(false));
+      audio.onended = () => finish(true);
+      audio.onerror = () => finish(false);
+      signal.addEventListener('abort', () => finish(false), { once: true });
+      audio.play().catch(() => finish(false));
     });
   } catch {
     return false;
@@ -90,14 +91,10 @@ async function playElevenLabsAnnouncement(text: string): Promise<boolean> {
 }
 
 // 2. Native SpeechSynthesis Fallback
-async function announceNativeFallback(text: string): Promise<AnnouncementResult> {
-  if (!ensureSpeechSynthesisReady()) return 'ended';
+function speakWithBrowserVoice(text: string, signal: AbortSignal): Promise<void> {
+  if (!ensureSpeechSynthesisReady()) return Promise.resolve();
 
-  const currentGeneration = ++announcementGeneration;
   const synthesis = window.speechSynthesis;
-
-  if (isAnnouncing) synthesis.cancel();
-  isAnnouncing = true;
 
   return new Promise((resolve) => {
     const utterance = new SpeechSynthesisUtterance(text);
@@ -107,78 +104,54 @@ async function announceNativeFallback(text: string): Promise<AnnouncementResult>
     }
     utterance.rate = 0.94;
 
-    const finalize = (result: AnnouncementResult) => {
-      if (currentGeneration !== announcementGeneration) return;
-      isAnnouncing = false;
-      resolve(result);
+    const stop = () => {
+      synthesis.cancel();
+      finish();
+    };
+    const timer = setTimeout(stop, SPEECH_TIMEOUT_MS);
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+      resolve();
     };
 
-    utterance.addEventListener('end', () => finalize('ended'));
-    utterance.addEventListener('error', () => finalize('ended'));
-    utterance.addEventListener('pause', () => finalize('interrupted'));
-    utterance.addEventListener('abort', () => finalize('interrupted'));
+    utterance.addEventListener('end', finish);
+    utterance.addEventListener('error', finish);
+    signal.addEventListener('abort', stop, { once: true });
 
     synthesis.cancel();
     synthesis.speak(utterance);
   });
 }
 
+// Resolves 'interrupted' if it was cancelled or replaced by a newer announcement
+async function announce(text: string): Promise<AnnouncementResult> {
+  cancelAnnouncement();
+  const controller = new AbortController();
+  currentAnnouncement = controller;
+  const { signal } = controller;
+
+  const played = await playElevenLabsAnnouncement(text, signal);
+  if (!played && !signal.aborted) await speakWithBrowserVoice(text, signal);
+
+  return signal.aborted ? 'interrupted' : 'ended';
+}
+
+function cancelAnnouncement() {
+  currentAnnouncement?.abort();
+  currentAnnouncement = null;
+}
+
 export function useSpeechAnnouncement() {
-  const announcedRef = useRef(false);
-
-  const announce = useCallback(
-    async (
-      name: string,
-      isContinuing = false,
-      pubDate?: string,
-      skipPrefix = false
-    ): Promise<AnnouncementResult> => {
-      const text = buildAnnouncementText(name, isContinuing, pubDate, skipPrefix);
-
-      // Attempt ElevenLabs HD Voice first
-      const elevenLabsSuccess = await playElevenLabsAnnouncement(text);
-      if (elevenLabsSuccess) return 'ended';
-
-      // Fallback to Native Speech Synthesis
-      return announceNativeFallback(text);
-    },
-    []
-  );
-
-  const cancelAnnouncement = useCallback(() => {
-    if (currentAudioElement) {
-      currentAudioElement.pause();
-      currentAudioElement = null;
-    }
-
-    if (ensureSpeechSynthesisReady()) {
-      window.speechSynthesis.cancel();
-      isAnnouncing = false;
-      announcementGeneration += 1;
-    }
-  }, []);
-
   useEffect(() => {
     if (!ensureSpeechSynthesisReady()) return;
     loadVoices();
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
     return () => {
-      cancelAnnouncement();
       window.speechSynthesis.onvoiceschanged = null;
     };
-  }, [cancelAnnouncement]);
+  }, []);
 
-  return {
-    announce,
-    cancelAnnouncement,
-    resetAnnouncedFlag: useCallback(() => {
-      announcedRef.current = false;
-    }, []),
-    setAnnouncedFlag: useCallback(() => {
-      announcedRef.current = true;
-    }, []),
-    hasAnnounced: useCallback(() => announcedRef.current, []),
-    isAnnouncing: () => isAnnouncing || !!currentAudioElement,
-  };
+  return { announce, cancelAnnouncement };
 }

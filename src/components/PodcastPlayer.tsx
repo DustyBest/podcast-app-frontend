@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import AudioPlayer from 'react-h5-audio-player';
 import 'react-h5-audio-player/lib/styles.css';
 import { useMediaSession } from '../hooks/useMediaSession';
 import { useProgressPersistence } from '../hooks/useProgressPersistence';
-import { useSpeechAnnouncement } from '../hooks/useSpeechAnnouncement';
+import { buildEpisodeAnnouncement, useSpeechAnnouncement } from '../hooks/useSpeechAnnouncement';
 
 interface PodcastPlayerProps {
   source?: string;
@@ -34,131 +34,149 @@ const PodcastPlayer = ({
 }: PodcastPlayerProps) => {
   const [imageLoaded, setImageLoaded] = useState(false);
   const audioRef = useRef<InstanceType<typeof AudioPlayer> | null>(null);
-  const skipJustHappenedRef = useRef(false);
+  // 'pending': not announced yet. 'announcing': the episode must stay silent. 'done': plays normally.
+  const introRef = useRef<'pending' | 'announcing' | 'done'>('pending');
+  const autoStartRef = useRef(false);
   const [announcementMessage, setAnnouncementMessage] = useState('');
 
-  const { announce, cancelAnnouncement, resetAnnouncedFlag, setAnnouncedFlag, hasAnnounced } =
-    useSpeechAnnouncement();
+  const { announce, cancelAnnouncement } = useSpeechAnnouncement();
   const { handleListen, clearProgress, getSavedProgress } = useProgressPersistence(audioUrl, audioRef);
 
-  useMediaSession({
-    audioUrl,
-    source,
-    image,
-    audioRef,
-    onClickNext,
-    onClickPrevious,
-    skipJustHappenedRef,
-    cancelAnnouncement,
-  });
-
-  useEffect(() => {
-    if (!audioUrl) return;
-    resetAnnouncedFlag();
-    skipJustHappenedRef.current = false;
-    setAnnouncementMessage('');
-  }, [audioUrl, resetAnnouncedFlag]);
-
-  useEffect(() => {
-    if (!audioUrl || !source || currentEpisodeIndex === undefined) return;
-
+  const playFromSavedPosition = useCallback(async () => {
     const audioEl = audioRef.current?.audio?.current;
     if (!audioEl) return;
 
-    let isCancelled = false;
+    introRef.current = 'done';
 
-    const triggerEpisodeAnnouncement = async () => {
-      if (isCancelled || !audioEl) return;
-
-      const progress = getSavedProgress();
-      const shouldContinue = progress > 2;
-      const result = await announce(source, shouldContinue, pubDate);
-
-      if (isCancelled) return;
-
-      if (progress > 0 && progress < audioEl.duration) {
-        audioEl.currentTime = progress;
-      }
-
-      if (result === 'ended') {
-        try {
-          await audioEl.play();
-        } catch (error) {
-          console.warn('Playback failed after episode change announcement', error);
-        }
-      }
-
-      setAnnouncementMessage(`${source} is now playing.`);
-    };
-
-    if (skipJustHappenedRef.current) {
-      void triggerEpisodeAnnouncement();
+    // duration is NaN until metadata loads; seeking then sets the start position
+    const progress = getSavedProgress();
+    if (progress > 0 && !(progress >= audioEl.duration)) {
+      audioEl.currentTime = progress;
     }
 
-    return () => {
-      isCancelled = true;
-    };
-  }, [announce, audioUrl, currentEpisodeIndex, getSavedProgress, pubDate, source]);
+    setAnnouncementMessage(`${source} is now playing.`);
+    try {
+      await audioEl.play();
+    } catch (error) {
+      console.warn('Playback failed', error);
+    }
+  }, [getSavedProgress, source]);
+
+  const startWithAnnouncement = useCallback(async () => {
+    if (!source) return;
+
+    introRef.current = 'announcing';
+    audioRef.current?.audio?.current?.pause();
+
+    const text = buildEpisodeAnnouncement(source, getSavedProgress() > 2, pubDate);
+    const result = await announce(text);
+    if (result === 'ended') await playFromSavedPosition();
+  }, [announce, getSavedProgress, playFromSavedPosition, pubDate, source]);
+
+  // Every way of asking for playback ends up here, so an announcement and an episode never overlap.
+  const requestPlay = useCallback(() => {
+    const audioEl = audioRef.current?.audio?.current;
+    if (!audioEl) return;
+
+    if (introRef.current === 'pending') {
+      // Mobile browsers only allow the later play() if this element was first played during the tap.
+      // Pausing straight away means nothing is heard.
+      audioEl.play().catch(() => {});
+      audioEl.pause();
+      void startWithAnnouncement();
+      return;
+    }
+
+    // Asking to play during an announcement skips the rest of it
+    cancelAnnouncement();
+    if (introRef.current === 'announcing') {
+      void playFromSavedPosition();
+    } else {
+      audioEl.play().catch((error) => console.warn('Playback failed', error));
+    }
+  }, [cancelAnnouncement, playFromSavedPosition, startWithAnnouncement]);
+
+  // Position updates also arrive while the episode is held back, and would overwrite the saved position
+  const saveProgress = useCallback(() => {
+    if (introRef.current === 'done') handleListen();
+  }, [handleListen]);
+
+  const requestPause = useCallback(() => {
+    cancelAnnouncement();
+    if (introRef.current === 'announcing') introRef.current = 'pending';
+    audioRef.current?.audio?.current?.pause();
+  }, [cancelAnnouncement]);
+
+  useEffect(() => {
+    if (!audioUrl) return;
+
+    introRef.current = 'pending';
+    setAnnouncementMessage('');
+
+    if (autoStartRef.current) {
+      autoStartRef.current = false;
+      void startWithAnnouncement();
+    }
+
+    return cancelAnnouncement;
+  }, [audioUrl, cancelAnnouncement, startWithAnnouncement]);
 
   const handleEnded = useCallback(async () => {
+    introRef.current = 'pending';
     clearProgress();
     if (onEnded) onEnded();
 
     if (isLastEpisode) {
-      await announce("That's all for today. See you next time!", false, undefined, true);
-      setAnnouncementMessage("That's all for today. See you next time!");
+      const message = "That's all for today. See you next time!";
+      setAnnouncementMessage(message);
+      await announce(message);
       return;
     }
 
     if (typeof currentEpisodeIndex === 'number' && onSelectEpisode) {
+      autoStartRef.current = true;
       onSelectEpisode(currentEpisodeIndex + 1);
     }
   }, [announce, clearProgress, currentEpisodeIndex, isLastEpisode, onEnded, onSelectEpisode]);
 
-  const handlePlay = useCallback(async () => {
-    if (!audioRef.current?.audio?.current || !source || !audioUrl) return;
+  // Catches playback that did not go through requestPlay, such as the player's keyboard shortcuts
+  const handlePlay = useCallback(() => {
+    if (introRef.current === 'done' || audioRef.current?.audio?.current?.paused) return;
+    requestPlay();
+  }, [requestPlay]);
 
-    const audioEl = audioRef.current.audio.current;
-
-    if (hasAnnounced()) return;
-
-    setAnnouncedFlag();
-
-    try {
-      audioEl.pause();
-    } catch (error) {
-      console.warn('Play announcement pre-pause failed', error);
-    }
-
-    const progress = getSavedProgress();
-    const announcementResult = await announce(source, progress > 2, pubDate);
-
-    if (progress > 0 && progress < audioEl.duration) {
-      audioEl.currentTime = progress;
-    }
-
-    if (announcementResult === 'ended') {
-      try {
-        await audioEl.play();
-      } catch (error) {
-        console.warn('Playback failed after user play announcement', error);
-      }
-    }
-
-    setAnnouncementMessage(`${source} is playing.`);
-  }, [announce, audioUrl, getSavedProgress, hasAnnounced, pubDate, setAnnouncedFlag, source]);
+  // The player's own button would start the episode before onPlay could stop it
+  const handleClickCapture = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      if (introRef.current === 'done') return;
+      if (!(event.target as Element).closest('.rhap_play-pause-button')) return;
+      event.stopPropagation();
+      requestPlay();
+    },
+    [requestPlay]
+  );
 
   const handleNext = useCallback(() => {
     cancelAnnouncement();
-    skipJustHappenedRef.current = true;
+    autoStartRef.current = true;
     if (onClickNext) onClickNext();
   }, [cancelAnnouncement, onClickNext]);
 
   const handlePrevious = useCallback(() => {
     cancelAnnouncement();
-    skipJustHappenedRef.current = true;
+    autoStartRef.current = true;
     if (onClickPrevious) onClickPrevious();
   }, [cancelAnnouncement, onClickPrevious]);
+
+  useMediaSession({
+    audioUrl,
+    source,
+    image,
+    onPlay: requestPlay,
+    onPause: requestPause,
+    onNext: handleNext,
+    onPrevious: handlePrevious,
+  });
 
   // Direct Jump Handlers
   const handleRewind10 = useCallback(() => {
@@ -210,7 +228,7 @@ const PodcastPlayer = ({
 
       <div className="relative" aria-live="polite" aria-atomic="true">
         {!loading && audioUrl ? (
-          <div>
+          <div onClickCapture={handleClickCapture}>
             {/* Quick-Jump Shortcut Bar */}
             <div className="flex justify-center items-center gap-6 mb-3">
               <button
@@ -241,11 +259,12 @@ const PodcastPlayer = ({
             <AudioPlayer
               ref={audioRef}
               src={audioUrl}
+              autoPlayAfterSrcChange={false}
               showSkipControls={true}
               showJumpControls={false}
               customAdditionalControls={[]}
               aria-label={source ? `Audio player for ${source}` : 'Audio player'}
-              onListen={handleListen}
+              onListen={saveProgress}
               onClickNext={handleNext}
               onClickPrevious={handlePrevious}
               onEnded={handleEnded}
