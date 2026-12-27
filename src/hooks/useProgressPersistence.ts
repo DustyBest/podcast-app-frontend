@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import AudioPlayer from 'react-h5-audio-player';
 
 const SAVE_INTERVAL_MS = 5000;
-const STORAGE_PREFIX = 'progress_';
+export const STORAGE_PREFIX = 'progress_';
 
 function readSavedProgress(key: string): number {
   const saved = window.localStorage.getItem(key);
@@ -12,6 +12,10 @@ function readSavedProgress(key: string): number {
   if (!Number.isFinite(parsed) || parsed < 0) return 0;
 
   return parsed;
+}
+
+export function getProgress(audioUrl: string): number {
+  return readSavedProgress(`${STORAGE_PREFIX}${audioUrl}`);
 }
 
 function safeSetProgress(audioUrl: string, currentTime: number) {

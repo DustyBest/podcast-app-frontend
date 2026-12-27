@@ -38,7 +38,10 @@ This is a **production-quality podcast application** I built to showcase modern 
 
 - **Auto-Progression**: Automatically plays next episode when current one ends
 - **Skip Controls**: Previous/next episode navigation with instant feedback
-- **Loading States**: Smooth loading animations and error handling
+- **Episode List**: Every show with its title, age and heard mark; tap to play
+- **Heard Episodes**: Finished episodes are skipped next time, with a "Play anyway" option
+- **Error Recovery**: Skips broken episodes, and offers Retry when the connection is lost
+- **Fresh Episodes**: The list refreshes when you return to the app, without interrupting playback
 
 ## 🏗️ Technical Architecture
 
@@ -80,7 +83,7 @@ useMediaSession()
 
 - **API Endpoint**: `https://podcast-app-backend-production.up.railway.app/api/episodes`
 - **RSS Processing**: Backend handles RSS feed fetching and parsing
-- **Episode Data**: `{ id, source, audioUrl, image, pubDate }`
+- **Episode Data**: `{ title, source, audioUrl, image, pubDate }`
 
 ## 🚀 Quick Start
 

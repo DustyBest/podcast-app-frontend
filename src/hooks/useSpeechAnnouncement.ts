@@ -40,54 +40,81 @@ export function buildEpisodeAnnouncement(name: string, isContinuing: boolean, pu
   return `From ${name}.`;
 }
 
+function getApiBase() {
+  const rawBase = (import.meta.env.VITE_API_BASE_URL || '').trim();
+  if (!rawBase) return 'https://podcast-app-backend-production.up.railway.app';
+
+  // Ensure base URL starts with https:// to prevent domain concatenation
+  const base = /^https?:\/\//.test(rawBase) ? rawBase : `https://${rawBase}`;
+  return base.replace(/\/$/, '');
+}
+
 // 1. ElevenLabs Audio Fetcher via Backend Proxy
-async function playElevenLabsAnnouncement(text: string, signal: AbortSignal): Promise<boolean> {
+async function fetchClip(text: string, signal?: AbortSignal): Promise<Blob | null> {
+  const timeout = AbortSignal.timeout(TTS_FETCH_TIMEOUT_MS);
   try {
-    const rawBase = import.meta.env.VITE_API_BASE_URL || '';
-    
-    // Ensure base URL starts with https:// to prevent domain concatenation
-    let apiBase = rawBase.trim();
-    if (!apiBase.startsWith('http://') && !apiBase.startsWith('https://')) {
-      apiBase = `https://${apiBase}`;
-    }
-    
-    // Fall back to Railway domain if variable is empty or invalid
-    if (!rawBase || rawBase.trim() === '' || apiBase === 'https://') {
-      apiBase = 'https://podcast-app-backend-production.up.railway.app';
-    }
-
-    // Remove any trailing slash
-    apiBase = apiBase.replace(/\/$/, '');
-
-    const res = await fetch(`${apiBase}/api/tts?text=${encodeURIComponent(text)}`, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(TTS_FETCH_TIMEOUT_MS)]),
+    const res = await fetch(`${getApiBase()}/api/tts?text=${encodeURIComponent(text)}`, {
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-
-    if (!res.ok) return false;
-
-    const blob = await res.blob();
-    if (signal.aborted) return false;
-
-    const audioUrl = URL.createObjectURL(blob);
-    const audio = new Audio(audioUrl);
-
-    return await new Promise((resolve) => {
-      const finish = (played: boolean) => {
-        audio.onended = null;
-        audio.onerror = null;
-        audio.pause();
-        URL.revokeObjectURL(audioUrl);
-        resolve(played);
-      };
-
-      audio.onended = () => finish(true);
-      audio.onerror = () => finish(false);
-      signal.addEventListener('abort', () => finish(false), { once: true });
-      audio.play().catch(() => finish(false));
-    });
+    return res.ok ? await res.blob() : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+// The next announcement, downloaded while the current episode is still playing
+let prepared: { text: string; clip: Promise<Blob | null> } | null = null;
+
+function prepareAnnouncement(text: string) {
+  if (prepared?.text !== text) prepared = { text, clip: fetchClip(text) };
+}
+
+function takeClip(text: string, signal: AbortSignal) {
+  const clip = prepared?.text === text ? prepared.clip : fetchClip(text, signal);
+  prepared = null;
+  return clip;
+}
+
+// One player for every announcement: phones may refuse sound from a player that was never started by a tap
+let announcer: HTMLAudioElement | null = null;
+
+function getAnnouncer() {
+  announcer ??= new Audio();
+  return announcer;
+}
+
+// Call during a tap
+function unlockAnnouncements() {
+  if (announcer) return;
+  const audio = getAnnouncer();
+  audio.play().catch(() => {});
+  audio.pause();
+}
+
+async function playElevenLabsAnnouncement(text: string, signal: AbortSignal): Promise<boolean> {
+  const clip = await takeClip(text, signal);
+  if (!clip || signal.aborted) return false;
+
+  const clipUrl = URL.createObjectURL(clip);
+  const audio = getAnnouncer();
+  audio.src = clipUrl;
+
+  return new Promise((resolve) => {
+    const stop = () => finish(false);
+    const finish = (played: boolean) => {
+      signal.removeEventListener('abort', stop);
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      URL.revokeObjectURL(clipUrl);
+      resolve(played);
+    };
+
+    audio.onended = () => finish(true);
+    audio.onerror = stop;
+    signal.addEventListener('abort', stop, { once: true });
+    audio.play().catch(stop);
+  });
 }
 
 // 2. Native SpeechSynthesis Fallback
@@ -153,5 +180,5 @@ export function useSpeechAnnouncement() {
     };
   }, []);
 
-  return { announce, cancelAnnouncement };
+  return { announce, cancelAnnouncement, prepareAnnouncement, unlockAnnouncements };
 }
