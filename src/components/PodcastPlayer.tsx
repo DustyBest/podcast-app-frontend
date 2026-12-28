@@ -5,6 +5,7 @@ import { isConnected } from '../episodes';
 import { useMediaSession } from '../hooks/useMediaSession';
 import { getProgress, useProgressPersistence } from '../hooks/useProgressPersistence';
 import { buildEpisodeAnnouncement, useSpeechAnnouncement } from '../hooks/useSpeechAnnouncement';
+import { setKeepAlive } from '../keepAlive';
 import type { Episode } from '../types';
 
 export type PlayerHandle = {
@@ -72,6 +73,7 @@ const PodcastPlayer = ({
   // The lock screen should offer Pause during announcements too, when the episode itself is silent
   const setWantsPlay = useCallback((wantsPlay: boolean) => {
     wantsPlayRef.current = wantsPlay;
+    setKeepAlive(wantsPlay);
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = wantsPlay ? 'playing' : 'paused';
   }, []);
 
@@ -184,6 +186,8 @@ const PodcastPlayer = ({
 
     return cancelAnnouncement;
   }, [audioUrl, cancelAnnouncement, setWantsPlay, startWithAnnouncement]);
+
+  useEffect(() => () => setKeepAlive(false), []);
 
   const startEpisode = useCallback(
     (target: Episode) => {
@@ -335,6 +339,7 @@ const PodcastPlayer = ({
 
   useMediaSession({
     episode,
+    audioRef,
     onPlay: requestPlay,
     onPause: stop,
     onNext: handleNext,

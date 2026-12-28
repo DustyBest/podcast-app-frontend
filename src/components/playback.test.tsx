@@ -22,11 +22,13 @@ let spoken: { text: string; finish: () => void }[] = [];
 let speaking = false;
 
 const episodeAudio = () => document.querySelector('audio')!;
-const announcementAudio = () => [...playing].find((el) => el.src.startsWith('blob:'));
+const announcementAudio = () => [...playing].find((el) => el.src.startsWith('blob:') && !el.loop);
+const keptAlive = () => [...playing].some((el) => el.loop);
+const audible = () => [...playing].filter((el) => !el.loop);
 const episodeIsPlaying = () => playing.has(episodeAudio());
 
 function checkOverlap() {
-  if (playing.size + (speaking ? 1 : 0) > 1) heardTogether = true;
+  if (audible().length + (speaking ? 1 : 0) > 1) heardTogether = true;
 }
 
 async function finish(el: HTMLMediaElement) {
@@ -186,6 +188,38 @@ test('continues to the next show when an episode ends', async () => {
   await finishAnnouncement();
   await waitFor(() => expect(episodeIsPlaying()).toBe(true));
   expect(episodeAudio().src).toContain('B.mp3');
+});
+
+test('something keeps playing through the handoff, so Android does not mute a locked phone', async () => {
+  expect(keptAlive()).toBe(false);
+  clickPlay();
+  expect(keptAlive()).toBe(true);
+  await respondToTts(0);
+  await finishAnnouncement();
+  await waitFor(() => expect(episodeIsPlaying()).toBe(true));
+
+  await finish(episodeAudio());
+  expect(audible()).toHaveLength(0);
+  expect(keptAlive()).toBe(true);
+  await respondToTts(1);
+  await finishAnnouncement();
+  await waitFor(() => expect(episodeIsPlaying()).toBe(true));
+  expect(keptAlive()).toBe(true);
+
+  await finish(episodeAudio());
+  await respondToTts(2);
+  expect(keptAlive()).toBe(true);
+  await finishAnnouncement();
+  await waitFor(() => expect(keptAlive()).toBe(false));
+});
+
+test('pausing also stops the keep-alive sound', async () => {
+  await startShowA();
+  await act(async () => {
+    episodeAudio().pause();
+    episodeAudio().dispatchEvent(new Event('pause'));
+  });
+  expect(keptAlive()).toBe(false);
 });
 
 test('Next announces and plays the next show', async () => {
