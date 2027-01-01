@@ -3,7 +3,10 @@
 // only a clip of 5 seconds or less, which is what an announcement is. This inaudible loop runs for as long
 // as playback is wanted, so the service lasts from the first tap to the last show.
 const LOOP_SECONDS = 10;
-const SAMPLE_RATE = 8000;
+// Chrome on Android mixes sounds with the same channel count at the sample rate of whichever started first.
+// That is this loop, so a low rate here muffles the announcements and every mono show.
+const SAMPLE_RATE = 48000;
+const TONE_HZ = 4000;
 
 function createInaudibleWav(): Blob {
   const samples = LOOP_SECONDS * SAMPLE_RATE;
@@ -24,7 +27,10 @@ function createInaudibleWav(): Blob {
   writeText(36, 'data');
   view.setUint32(40, samples * 2, true);
   // The quietest possible signal rather than pure silence, which a browser could treat as not playing
-  for (let i = 0; i < samples; i++) view.setInt16(44 + i * 2, i % 2 ? 1 : -1, true);
+  const halfWave = SAMPLE_RATE / TONE_HZ / 2;
+  for (let i = 0; i < samples; i++) {
+    view.setInt16(44 + i * 2, Math.floor(i / halfWave) % 2 ? 1 : -1, true);
+  }
 
   return new Blob([view.buffer], { type: 'audio/wav' });
 }

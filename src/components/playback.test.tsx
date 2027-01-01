@@ -222,6 +222,17 @@ test('pausing also stops the keep-alive sound', async () => {
   expect(keptAlive()).toBe(false);
 });
 
+test('the keep-alive sound has a full sample rate, so Chrome does not muffle what plays with it', async () => {
+  const createObjectURL = vi.spyOn(URL, 'createObjectURL');
+  vi.resetModules();
+  const { setKeepAlive } = await import('../keepAlive');
+  setKeepAlive(true);
+
+  const wav = new DataView(await (createObjectURL.mock.calls[0][0] as Blob).arrayBuffer());
+  expect(wav.getUint32(24, true)).toBeGreaterThanOrEqual(44100);
+  setKeepAlive(false);
+});
+
 test('Next announces and plays the next show', async () => {
   await startShowA();
   clickNext();
